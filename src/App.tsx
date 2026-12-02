@@ -632,6 +632,7 @@ export default function App() {
       const folders = foldersData.files || [];
       const allVideos: VideoItem[] = [];
       const seen = new Set<string>();
+      const apiKey = import.meta.env.VITE_YOUTUBE_API_KEY;
 
       // Load single playlists.json once for the primary vault folder
       if (folders.length > 0) {
@@ -674,7 +675,6 @@ export default function App() {
             }
 
             // Batch fetch details from YouTube API (up to 50 per call)
-            const apiKey = import.meta.env.VITE_YOUTUBE_API_KEY;
             if (apiKey && ytIds.length > 0) {
               for (let i = 0; i < ytIds.length; i += 50) {
                 const chunk = ytIds.slice(i, i + 50);
@@ -705,7 +705,27 @@ export default function App() {
           console.error("Failed to load links.txt from Drive:", err);
         }
 
-        // 3. Scan for actual video files (MP4, MKV, etc.)
+        // 3. List existing .jpg thumbnails in this folder (main or shared)
+        // ponytail: single pageSize=1000 list per folder; paginate if a folder exceeds 1000 thumbnails
+        const jpgMap = new Map<string, string>();
+        try {
+          const jpgQuery = encodeURIComponent(
+            `'${folder.id}' in parents and mimeType = 'image/jpeg' and trashed = false`
+          );
+          const jpgRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files?q=${jpgQuery}&fields=files(id,name)&pageSize=1000&includeItemsFromAllDrives=true&supportsAllDrives=true`,
+            { headers: { Authorization: `Bearer ${accessToken}` } }
+          );
+          if (jpgRes.ok) {
+            const jpgData = await jpgRes.json();
+            for (const jf of jpgData.files || []) {
+              jpgMap.set(jf.name, jf.id);
+            }
+          }
+        } catch {}
+
+        const folderVideos: VideoItem[] = [];
+        const folderMissing: { id: string; title: string; jpgName: string }[] = [];
         let pageToken = "";
         do {
           const q = encodeURIComponent(
@@ -730,21 +750,98 @@ export default function App() {
           for (const file of data.files || []) {
             if (seen.has(file.id)) continue;
             seen.add(file.id);
-            const cleanTitle = file.name.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ");
+            const baseName = file.name.replace(/\.[^/.]+$/, "");
+            const cleanTitle = baseName.replace(/[_-]+/g, " ");
             const dur = formatDuration(file.videoMediaMetadata?.durationMillis);
-            allVideos.push({
+            const jpgName = `${baseName}.jpg`;
+            const jpgId = jpgMap.get(jpgName);
+            if (!jpgId) folderMissing.push({ id: file.id, title: cleanTitle, jpgName });
+            folderVideos.push({
               id: file.id,
               source: "drive",
               title: cleanTitle,
               category: inferCategory(cleanTitle),
               channel: ownerName,
-              thumbnail: file.thumbnailLink ? file.thumbnailLink.replace(/=s\d+$/, "=s640") : "",
+              thumbnail: jpgId
+                ? `/drive-stream/${jpgId}`
+                : file.thumbnailLink
+                  ? file.thumbnailLink.replace(/=s\d+$/, "=s640")
+                  : "",
               duration: dur?.label,
               durationSec: dur?.sec,
             });
           }
           pageToken = data.nextPageToken || "";
         } while (pageToken);
+
+        // Find missing thumbnails on YouTube, upload .jpg into this Drive folder, then display
+        // ponytail: uses 100-unit search.list per missing video; swap to backend if quota tightens
+        if (apiKey && folderMissing.length > 0) {
+          const resolved = new Map<string, string>();
+          for (let i = 0; i < folderMissing.length; i += 5) {
+            const batch = folderMissing.slice(i, i + 5);
+            let quotaHit = false;
+            await Promise.all(
+              batch.map(async ({ id, title, jpgName }) => {
+                try {
+                  const res = await fetch(
+                    `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=1&q=${encodeURIComponent(title)}&key=${apiKey}`
+                  );
+                  if (!res.ok) {
+                    if (res.status === 403 || res.status === 429) quotaHit = true;
+                    return;
+                  }
+                  const ytData = await res.json();
+                  const ytThumb =
+                    ytData.items?.[0]?.snippet?.thumbnails?.high?.url ||
+                    ytData.items?.[0]?.snippet?.thumbnails?.medium?.url;
+                  if (!ytThumb) return;
+
+                  // Download YouTube .jpg and upload to this Drive folder
+                  const imgRes = await fetch(ytThumb);
+                  if (imgRes.ok) {
+                    const blob = await imgRes.blob();
+                    const form = new FormData();
+                    form.append(
+                      "metadata",
+                      new Blob(
+                        [JSON.stringify({ name: jpgName, parents: [folder.id], mimeType: "image/jpeg" })],
+                        { type: "application/json" }
+                      )
+                    );
+                    form.append("file", blob);
+                    const upRes = await fetch(
+                      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true",
+                      {
+                        method: "POST",
+                        headers: { Authorization: `Bearer ${accessToken}` },
+                        body: form,
+                      }
+                    );
+                    if (upRes.ok) {
+                      const created = await upRes.json();
+                      if (created.id) {
+                        resolved.set(id, `/drive-stream/${created.id}`);
+                        return;
+                      }
+                    }
+                  }
+                  // Fallback to YouTube URL if Drive upload is denied (e.g. read-only shared folder)
+                  resolved.set(id, ytThumb);
+                } catch {}
+              })
+            );
+            if (quotaHit) break;
+          }
+
+          if (resolved.size > 0) {
+            for (const v of folderVideos) {
+              if (resolved.has(v.id)) v.thumbnail = resolved.get(v.id)!;
+            }
+          }
+        }
+
+        allVideos.push(...folderVideos);
       }
 
       setDriveVideos(allVideos);
